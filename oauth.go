@@ -56,7 +56,9 @@ type credential struct {
 
 func (c credential) bearer() string {
 	if c.Identity != "" {
-		return c.Identity
+		if exp, ok := jwtExpiry(c.Identity); !ok || exp.After(time.Now()) || c.Access == "" {
+			return c.Identity
+		}
 	}
 	return c.Access
 }
@@ -269,13 +271,30 @@ func parseAuth(req pluginapi.AuthParseRequest) (pluginapi.AuthParseResponse, *pl
 	return pluginapi.AuthParseResponse{Handled: true, Auth: result}, nil
 }
 
-func nextRefreshAt(expires time.Time) time.Time {
+// refreshIntervalSeconds picks a CPA auto-refresh interval matching half of
+// the token's remaining lifetime (capped at 2h). CPA triggers background
+// refreshes at min(expires_at - interval, last_refresh + interval), so using
+// half the token lifetime avoids 5-minute refresh storms while still refreshing
+// well ahead of expiry.
+func refreshIntervalSeconds(expires time.Time) int {
 	remaining := time.Until(expires)
-	margin := 5 * time.Minute
-	if remaining < 10*time.Minute {
-		margin = 2 * time.Minute
+	switch {
+	case remaining <= 2*time.Minute:
+		return 300
+	case remaining < 10*time.Minute:
+		return max(int((remaining/2)/time.Second), 60)
+	default:
+		half := remaining / 2
+		if half > 2*time.Hour {
+			half = 2 * time.Hour
+		}
+		return int(half / time.Second)
 	}
-	return expires.Add(-margin)
+}
+
+func nextRefreshAt(expires time.Time) time.Time {
+	interval := time.Duration(refreshIntervalSeconds(expires)) * time.Second
+	return expires.Add(-interval)
 }
 
 func (c credential) auth(storage []byte) pluginapi.AuthData {
@@ -284,6 +303,20 @@ func (c credential) auth(storage []byte) pluginapi.AuthData {
 	}
 	fingerprint := sha256.Sum256([]byte(c.Portal + "\x00" + c.Tenant + "\x00" + c.Actor))
 	filename := id + "-" + hex.EncodeToString(fingerprint[:12]) + ".json"
+	intervalSecs := refreshIntervalSeconds(c.Expires)
+	meta := map[string]any{
+		"type":                     id,
+		"oauth_provider":           c.Portal,
+		"email":                    c.Email,
+		"expires_at":               c.Expires.UTC().Format(time.RFC3339),
+		"refresh_interval_seconds": intervalSecs,
+	}
+	if c.Access != "" {
+		meta["access_token"] = c.Access
+	}
+	if c.Refresh != "" {
+		meta["refresh_token"] = c.Refresh
+	}
 	return pluginapi.AuthData{
 		Provider:    id,
 		ID:          filename,
@@ -293,15 +326,9 @@ func (c credential) auth(storage []byte) pluginapi.AuthData {
 		Disabled:    c.Disabled,
 		ProxyURL:    c.ProxyURL,
 		StorageJSON: storage,
-		Metadata: map[string]any{
-			"type":                     id,
-			"oauth_provider":           c.Portal,
-			"email":                    c.Email,
-			"expires_at":               c.Expires.UTC().Format(time.RFC3339),
-			"refresh_interval_seconds": 300,
-		},
+		Metadata:    meta,
 		Attributes: map[string]string{
-			"refresh_interval_seconds": "300",
+			"refresh_interval_seconds": strconv.Itoa(intervalSecs),
 		},
 		NextRefreshAfter: nextRefreshAt(c.Expires),
 	}
@@ -423,16 +450,32 @@ func decodeJWTClaims(token string) map[string]any {
 	return claims
 }
 
+func jwtExpiry(token string) (time.Time, bool) {
+	claims := decodeJWTClaims(token)
+	if claims == nil {
+		return time.Time{}, false
+	}
+	exp := firstInt64(claims, "exp")
+	if exp <= 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(exp, 0), true
+}
+
 func (c *credential) tokens(transport oauthTransport, exchange any) *pluginabi.Error {
 	data, failure := transport.post(c.TokenURL, exchange, "")
 	if failure != nil {
 		return failure
 	}
+	now := time.Now()
 	c.Access = firstString(data, "access_token", "accessToken")
-	// Refresh responses are not guaranteed to repeat id_token; preserve the
-	// previous one so WebSocket auth does not silently fall back to access_token.
+	// Refresh responses are not guaranteed to repeat id_token. Keep a still-valid
+	// id_token so WebSocket auth continues using it, but clear an expired or
+	// near-expiry id_token so refresh does not loop on a dead JWT.
 	if nextID := firstString(data, "id_token", "idToken"); nextID != "" {
 		c.Identity = nextID
+	} else if idExp, ok := jwtExpiry(c.Identity); ok && !idExp.After(now.Add(5*time.Minute)) {
+		c.Identity = ""
 	}
 	if nextRefresh := firstString(data, "refresh_token", "refreshToken"); nextRefresh != "" {
 		c.Refresh = nextRefresh
@@ -441,19 +484,15 @@ func (c *credential) tokens(transport oauthTransport, exchange any) *pluginabi.E
 		return badCredential()
 	}
 
-	now := time.Now()
 	c.Expires = time.Time{}
 	if seconds := firstInt64(data, "expires_in", "expiresIn"); seconds > 0 && seconds < 86400*30 {
 		c.Expires = now.Add(time.Duration(seconds) * time.Second)
 	}
 	// The WebSocket uses the ID token when present; refresh before whichever
 	// token expires first.
-	if claims := decodeJWTClaims(c.bearer()); claims != nil {
-		if exp := firstInt64(claims, "exp"); exp > now.Unix() {
-			jwtExpiry := time.Unix(exp, 0)
-			if c.Expires.IsZero() || jwtExpiry.Before(c.Expires) {
-				c.Expires = jwtExpiry
-			}
+	if jwtExp, ok := jwtExpiry(c.bearer()); ok && jwtExp.After(now) {
+		if c.Expires.IsZero() || jwtExp.Before(c.Expires) {
+			c.Expires = jwtExp
 		}
 	}
 	if c.Expires.IsZero() && c.Refresh != "" {
@@ -855,9 +894,15 @@ func (g *generation) remoteDiscovery(req pluginapi.ManagementRequest, transport 
 }
 
 type refreshFlight struct {
-	done    chan struct{}
-	result  pluginapi.AuthRefreshResponse
-	failure *pluginabi.Error
+	fromRefresh string
+	done        chan struct{}
+	cred        credential
+	failure     *pluginabi.Error
+}
+
+type recentRefresh struct {
+	fromRefresh string
+	cred        credential
 }
 
 func mergeStorageJSON(base []byte, c credential, hostMeta map[string]any) []byte {
@@ -867,8 +912,15 @@ func mergeStorageJSON(base []byte, c credential, hostMeta map[string]any) []byte
 	}
 	merged := make(map[string]any)
 	if len(base) > 0 {
-		if json.Unmarshal(base, &merged) != nil || merged == nil {
-			merged = make(map[string]any)
+		var decoded map[string]any
+		if json.Unmarshal(base, &decoded) == nil && decoded != nil {
+			// Retain only host-managed fields from base so cleared credential
+			// fields (such as an expired id_token) are not resurrected.
+			for key, value := range decoded {
+				if isHostManagedMetadataKey(key) {
+					merged[key] = value
+				}
+			}
 		}
 	}
 	for key, value := range hostMeta {
@@ -901,6 +953,14 @@ func mergeStorageJSON(base []byte, c credential, hostMeta map[string]any) []byte
 	return out
 }
 
+func buildRefreshResponse(req pluginapi.AuthRefreshRequest, saved credential, hostMeta map[string]any) pluginapi.AuthRefreshResponse {
+	applyHostScalarFields(hostMeta, &saved.Prefix, &saved.ProxyURL, &saved.Disabled)
+	updated := saved.auth(mergeStorageJSON(req.StorageJSON, saved, hostMeta))
+	updated.ID = req.AuthID
+	applyHostMetadata(&updated, hostMeta, req.Attributes)
+	return pluginapi.AuthRefreshResponse{Auth: updated, NextRefreshAfter: updated.NextRefreshAfter}
+}
+
 func (g *generation) refresh(req pluginapi.AuthRefreshRequest, transport oauthTransport) (pluginapi.AuthRefreshResponse, *pluginabi.Error) {
 	var empty pluginapi.AuthRefreshResponse
 	if req.AuthID == "" {
@@ -910,25 +970,52 @@ func (g *generation) refresh(req pluginapi.AuthRefreshRequest, transport oauthTr
 	if failure != nil || saved.Refresh == "" {
 		return empty, badCredential()
 	}
-	digest := sha256.Sum256(req.StorageJSON)
-	key := req.AuthID + "/" + hex.EncodeToString(digest[:])
-	g.refreshMu.Lock()
-	if g.refreshes == nil {
-		g.refreshes = make(map[string]*refreshFlight)
-	}
-	if pending := g.refreshes[key]; pending != nil {
-		g.refreshMu.Unlock()
-		select {
-		case <-pending.done:
-			return pending.result, pending.failure
-		case <-g.ctx.Done():
-			return empty, pluginabi.NewError("unavailable", "QuickWork is shutting down", 503)
+	origRefresh := saved.Refresh
+	hostMeta := refreshHostMetadata(req.Metadata, req.StorageJSON)
+
+	var pending *refreshFlight
+	for {
+		g.refreshMu.Lock()
+		if g.refreshes == nil {
+			g.refreshes = make(map[string]*refreshFlight)
 		}
+		if inflight := g.refreshes[req.AuthID]; inflight != nil {
+			g.refreshMu.Unlock()
+			select {
+			case <-inflight.done:
+				if inflight.fromRefresh == origRefresh {
+					if inflight.failure != nil {
+						return empty, inflight.failure
+					}
+					return buildRefreshResponse(req, inflight.cred, hostMeta), nil
+				}
+				continue
+			case <-g.ctx.Done():
+				return empty, pluginabi.NewError("unavailable", "QuickWork is shutting down", 503)
+			}
+		}
+		if recent, ok := g.recentRefreshes[req.AuthID]; ok && recent.fromRefresh == origRefresh && time.Now().Add(time.Minute).Before(recent.cred.Expires) {
+			g.refreshMu.Unlock()
+			return buildRefreshResponse(req, recent.cred, hostMeta), nil
+		}
+		pending = &refreshFlight{fromRefresh: origRefresh, done: make(chan struct{})}
+		g.refreshes[req.AuthID] = pending
+		g.refreshMu.Unlock()
+		break
 	}
-	pending := &refreshFlight{done: make(chan struct{})}
-	g.refreshes[key] = pending
-	g.refreshMu.Unlock()
-	defer func() { close(pending.done); g.refreshMu.Lock(); delete(g.refreshes, key); g.refreshMu.Unlock() }()
+	defer func() {
+		g.refreshMu.Lock()
+		if pending.failure == nil {
+			if g.recentRefreshes == nil {
+				g.recentRefreshes = make(map[string]recentRefresh)
+			}
+			g.recentRefreshes[req.AuthID] = recentRefresh{fromRefresh: origRefresh, cred: pending.cred}
+		}
+		delete(g.refreshes, req.AuthID)
+		g.refreshMu.Unlock()
+		close(pending.done)
+	}()
+
 	var exchange any
 	if saved.Portal == enterprise {
 		form := url.Values{"grant_type": {"refresh_token"}, "client_id": {saved.ClientID}, "refresh_token": {saved.Refresh}}
@@ -939,7 +1026,6 @@ func (g *generation) refresh(req pluginapi.AuthRefreshRequest, transport oauthTr
 	} else {
 		exchange = map[string]string{"grantType": "refresh_token", "clientId": saved.ClientID, "clientSecret": saved.ClientSecret, "refreshToken": saved.Refresh}
 	}
-	hostMeta := refreshHostMetadata(req.Metadata, req.StorageJSON)
 	applyHostScalarFields(hostMeta, &saved.Prefix, &saved.ProxyURL, &saved.Disabled)
 	ctx, cancel := context.WithTimeout(g.ctx, 30*time.Second)
 	defer cancel()
@@ -947,11 +1033,8 @@ func (g *generation) refresh(req pluginapi.AuthRefreshRequest, transport oauthTr
 	if pending.failure = saved.tokens(transport.withProxy(ctx, proxyRaw), exchange); pending.failure != nil {
 		return empty, pending.failure
 	}
-	updated := saved.auth(mergeStorageJSON(req.StorageJSON, saved, hostMeta))
-	updated.ID = req.AuthID
-	applyHostMetadata(&updated, hostMeta, req.Attributes)
-	pending.result = pluginapi.AuthRefreshResponse{Auth: updated, NextRefreshAfter: updated.NextRefreshAfter}
-	return pending.result, nil
+	pending.cred = saved
+	return buildRefreshResponse(req, saved, hostMeta), nil
 }
 
 func authFileNameForSave(authID string, attrs map[string]string, fallback string) string {
@@ -1002,7 +1085,14 @@ func (g *generation) ensureFreshCredential(authID, authProvider string, storageJ
 	if failure != nil {
 		return credential{}, false, failure
 	}
-	if time.Now().Add(time.Minute).Before(saved.Expires) {
+	now := time.Now()
+	needsRefresh := !now.Add(time.Minute).Before(saved.Expires)
+	if !needsRefresh && saved.Identity != "" {
+		if idExp, ok := jwtExpiry(saved.Identity); ok && !idExp.After(now.Add(time.Minute)) {
+			needsRefresh = true
+		}
+	}
+	if !needsRefresh {
 		return saved, false, nil
 	}
 	if strings.TrimSpace(saved.Refresh) == "" {

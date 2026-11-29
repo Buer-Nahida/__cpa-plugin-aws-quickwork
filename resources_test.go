@@ -24,15 +24,23 @@ func TestOMCResourceRPC(t *testing.T) {
 	if json.Unmarshal(raw(value), &registered) != nil || len(registered.Routes) != 1 || registered.Routes[0].Path != discoveryRoute || registered.Routes[0].Method != http.MethodPost || len(registered.Resources) != 4 || registered.Resources[0].Path != "/omc.json" || registered.Resources[1].Path != "/logo.svg" {
 		t.Fatalf("unexpected resource registration: %+v", registered)
 	}
-	regVal, regFail := runtime.call(pluginabi.MethodPluginRegister, raw(map[string]any{"schema_version": pluginabi.SchemaVersion}), nil)
-	if regFail != nil {
-		t.Fatalf("plugin register: %v", regFail)
-	}
-	var regResp struct {
-		Metadata pluginapi.Metadata `json:"metadata"`
-	}
-	if err := json.Unmarshal(raw(regVal), &regResp); err != nil || regResp.Metadata.Logo != pluginLogoURL {
-		t.Fatalf("unexpected metadata logo: %+v (%v)", regResp.Metadata, err)
+	for _, method := range []string{pluginabi.MethodPluginRegister, pluginabi.MethodPluginReconfigure} {
+		if _, fail := runtime.call(method, raw(map[string]any{"schema_version": pluginabi.SchemaVersionMultiAuthProviders - 1}), nil); fail == nil || fail.Code != "unsupported_schema" {
+			t.Fatalf("%s accepted schema below 10: %v", method, fail)
+		}
+		for _, hostSchema := range []uint32{pluginabi.SchemaVersionMultiAuthProviders, pluginabi.SchemaVersion, pluginabi.SchemaVersion + 1, pluginabi.SchemaVersion + 2} {
+			regVal, regFail := runtime.call(method, raw(map[string]any{"schema_version": hostSchema}), nil)
+			if regFail != nil {
+				t.Fatalf("%s rejected host schema %d: %v", method, hostSchema, regFail)
+			}
+			var regResp struct {
+				SchemaVersion uint32             `json:"schema_version"`
+				Metadata      pluginapi.Metadata `json:"metadata"`
+			}
+			if err := json.Unmarshal(raw(regVal), &regResp); err != nil || regResp.SchemaVersion != pluginabi.SchemaVersion || regResp.Metadata.Logo != pluginLogoURL {
+				t.Fatalf("%s schema %d unexpected response: %+v (%v)", method, hostSchema, regResp, err)
+			}
+		}
 	}
 	logoVal, logoFail := runtime.call(pluginabi.MethodManagementHandle, raw(pluginapi.ManagementRequest{Method: http.MethodGet, Path: publicResourceBase + "/logo.svg"}), nil)
 	if logoFail != nil {

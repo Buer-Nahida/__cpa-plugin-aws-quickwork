@@ -17,7 +17,7 @@ import (
 const (
 	id             = "aws-quickwork"
 	name           = "Amazon QuickWork"
-	version        = "0.3.4"
+	version        = "0.3.5"
 	maxRPC         = 4 << 20
 	personal       = id + "-personal"
 	enterprise     = id + "-enterprise"
@@ -136,13 +136,14 @@ type engine struct {
 
 type generation struct {
 	settings
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	flows     sync.Map
-	refreshMu sync.Mutex
-	refreshes map[string]*refreshFlight
-	sessions  *conversationStore
+	ctx             context.Context
+	cancel          context.CancelFunc
+	wg              sync.WaitGroup
+	flows           sync.Map
+	refreshMu       sync.Mutex
+	refreshes       map[string]*refreshFlight
+	recentRefreshes map[string]recentRefresh
+	sessions        *conversationStore
 }
 
 func (e *engine) swap(cfg *settings) {
@@ -236,8 +237,8 @@ func (e *engine) call(method string, raw []byte, host hostCallback, transport ..
 		if failure := decode(raw, &req); failure != nil {
 			return nil, failure
 		}
-		if req.SchemaVersion != pluginabi.SchemaVersion {
-			return nil, pluginabi.NewError("unsupported_schema", "QuickWork requires CPA RPC schema 10", 400)
+		if req.SchemaVersion < pluginabi.SchemaVersionMultiAuthProviders {
+			return nil, pluginabi.NewError("unsupported_schema", "QuickWork requires CPA RPC schema 10 or newer", 400)
 		}
 		cfg, failure := parseSettings(req.ConfigYAML)
 		if failure != nil {

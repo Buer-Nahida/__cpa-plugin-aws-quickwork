@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -818,14 +819,26 @@ func TestAuthMetadataIncludesAutoRefreshHints(t *testing.T) {
 	if parsed.Auth.Metadata["expires_at"] != exp.Format(time.RFC3339) {
 		t.Fatalf("expected expires_at %q in metadata, got %v", exp.Format(time.RFC3339), parsed.Auth.Metadata["expires_at"])
 	}
-	if parsed.Auth.Metadata["refresh_interval_seconds"] != 300 {
-		t.Fatalf("expected refresh_interval_seconds=300 in metadata, got %v", parsed.Auth.Metadata["refresh_interval_seconds"])
+	if parsed.Auth.Metadata["access_token"] != "fixture-access" || parsed.Auth.Metadata["refresh_token"] != "fixture-refresh" {
+		t.Fatalf("expected access_token and refresh_token in metadata for CPA lifecycle checks, got %#v", parsed.Auth.Metadata)
 	}
-	if parsed.Auth.Attributes["refresh_interval_seconds"] != "300" {
-		t.Fatalf("expected refresh_interval_seconds=300 in attributes, got %v", parsed.Auth.Attributes["refresh_interval_seconds"])
+	interval, ok := parsed.Auth.Metadata["refresh_interval_seconds"].(int)
+	if !ok || interval < 1300 || interval > 1400 {
+		t.Fatalf("expected ~half-lifetime (~1350s) refresh_interval_seconds for 45m token, got %v", parsed.Auth.Metadata["refresh_interval_seconds"])
 	}
-	if !parsed.Auth.NextRefreshAfter.Before(exp) {
-		t.Fatalf("expected NextRefreshAfter before expiry, got %v vs %v", parsed.Auth.NextRefreshAfter, exp)
+	if parsed.Auth.Attributes["refresh_interval_seconds"] != strconv.Itoa(interval) {
+		t.Fatalf("expected refresh_interval_seconds attribute %q, got %#v", strconv.Itoa(interval), parsed.Auth.Attributes)
+	}
+	if !parsed.Auth.NextRefreshAfter.Before(exp) || !parsed.Auth.NextRefreshAfter.After(time.Now().Add(20*time.Minute)) {
+		t.Fatalf("expected NextRefreshAfter ~halfway before expiry, got %v vs %v", parsed.Auth.NextRefreshAfter, exp)
+	}
+
+	// Long-lived tokens cap refresh_interval_seconds at 2h (7200s); expired tokens fall back to 300s.
+	if got := refreshIntervalSeconds(time.Now().Add(8 * time.Hour)); got != 7200 {
+		t.Fatalf("expected 7200s cap for 8h token, got %d", got)
+	}
+	if got := refreshIntervalSeconds(time.Now().Add(-5 * time.Minute)); got != 300 {
+		t.Fatalf("expected 300s for expired token, got %d", got)
 	}
 }
 
@@ -1076,7 +1089,10 @@ func TestParseAuthPreservesHostMetadataAndNote(t *testing.T) {
 			t.Fatalf("expected host-managed metadata key %q to be preserved, got %#v", key, parsed.Auth.Metadata)
 		}
 	}
-	for _, secretKey := range []string{"access_token", "refresh_token", "id_token", "client_secret", "client_id", "token_url", "tenant", "actor", "label"} {
+	if parsed.Auth.Metadata["access_token"] != "fixture-access" || parsed.Auth.Metadata["refresh_token"] != "fixture-refresh" {
+		t.Fatalf("expected access_token and refresh_token in metadata, got %#v", parsed.Auth.Metadata)
+	}
+	for _, secretKey := range []string{"id_token", "client_secret", "client_id", "token_url", "tenant", "actor", "label"} {
 		if _, leaked := parsed.Auth.Metadata[secretKey]; leaked {
 			t.Fatalf("credential-owned field %q must not leak into Metadata", secretKey)
 		}
@@ -1246,6 +1262,208 @@ func TestRefreshPreservesAndClearsNoteAndHostMetadata(t *testing.T) {
 		}
 		if reparsed.Auth.Metadata["note"] != "持久备注" || reparsed.Auth.Attributes["note"] != "持久备注" {
 			t.Fatalf("expected note to survive HostAuthSave + parseAuth, got meta=%#v attrs=%#v", reparsed.Auth.Metadata, reparsed.Auth.Attributes)
+		}
+	})
+}
+
+func TestRefreshClearsStaleIDTokenAndDeduplicatesByAuthID(t *testing.T) {
+	t.Run("clears_expiring_and_expired_id_token_when_omitted_on_refresh", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			offset time.Duration
+		}{
+			{name: "near_expiry_id_token", offset: 2 * time.Minute},
+			{name: "expired_id_token", offset: -10 * time.Minute},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var rt engine
+				cfg := defaultSettings()
+				rt.swap(&cfg)
+				t.Cleanup(rt.stop)
+
+				staleID := makeTestJWT(map[string]any{"exp": time.Now().Add(tc.offset).Unix()})
+				cred := credential{
+					Type:     id,
+					Portal:   personal,
+					Tenant:   personalTenant,
+					TokenURL: "https://oidc.us-east-1.amazonaws.com/token",
+					ClientID: "fixture-client",
+					Access:   "old-access",
+					Refresh:  "old-refresh",
+					Identity: staleID,
+					Expires:  time.Now().Add(30 * time.Minute).UTC().Truncate(time.Second),
+					Actor:    "fixture-actor",
+					Email:    "user@example.invalid",
+				}
+				if tc.offset < 0 && cred.bearer() != "old-access" {
+					t.Fatalf("expired id_token must not override non-empty access_token in bearer(), got %q", cred.bearer())
+				}
+
+				transport := oauthTransport{callbackID: "cb-stale", send: func(_ string, _ pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+					return pluginapi.HTTPResponse{
+						StatusCode: 200,
+						Body:       raw(map[string]any{"access_token": "fresh-access", "refresh_token": "fresh-refresh", "expires_in": 3600}),
+					}, nil
+				}}
+				resp, failure := rt.generation.refresh(pluginapi.AuthRefreshRequest{
+					AuthID:       "aws-quickwork-stale-id.json",
+					AuthProvider: id,
+					StorageJSON:  raw(cred),
+					Metadata:     map[string]any{"access_token": "stale-meta-access", "refresh_token": "stale-meta-refresh", "note": "keep"},
+				}, transport)
+				if failure != nil {
+					t.Fatalf("refresh failed: %v", failure)
+				}
+				saved, failure := readCredential(id, resp.Auth.StorageJSON)
+				if failure != nil {
+					t.Fatalf("readCredential failed: %v", failure)
+				}
+				if saved.Identity != "" || saved.bearer() != "fresh-access" {
+					t.Fatalf("expected stale id_token cleared and bearer=fresh-access, got id=%q bearer=%q", saved.Identity, saved.bearer())
+				}
+				if time.Until(saved.Expires) < 50*time.Minute {
+					t.Fatalf("expected refreshed expiry ~60m (not clamped to stale id_token), got %v", time.Until(saved.Expires))
+				}
+				var persisted map[string]any
+				if err := json.Unmarshal(resp.Auth.StorageJSON, &persisted); err != nil {
+					t.Fatalf("unmarshal StorageJSON: %v", err)
+				}
+				if _, exists := persisted["id_token"]; exists {
+					t.Fatalf("expected stale id_token removed from StorageJSON, got %s", string(resp.Auth.StorageJSON))
+				}
+				if resp.Auth.Metadata["access_token"] != "fresh-access" || resp.Auth.Metadata["refresh_token"] != "fresh-refresh" {
+					t.Fatalf("expected fresh tokens in Metadata (not stale request metadata), got %#v", resp.Auth.Metadata)
+				}
+				if resp.Auth.Metadata["note"] != "keep" {
+					t.Fatalf("expected host note preserved, got %#v", resp.Auth.Metadata)
+				}
+			})
+		}
+	})
+
+	t.Run("deduplicates_concurrent_and_stale_snapshot_refreshes_by_auth_id", func(t *testing.T) {
+		var rt engine
+		cfg := defaultSettings()
+		rt.swap(&cfg)
+		t.Cleanup(rt.stop)
+
+		cred := credential{
+			Type:     id,
+			Portal:   personal,
+			Tenant:   personalTenant,
+			TokenURL: "https://oidc.us-east-1.amazonaws.com/token",
+			ClientID: "fixture-client",
+			Access:   "old-access",
+			Refresh:  "rotating-rt-1",
+			Expires:  time.Now().Add(-time.Minute).UTC().Truncate(time.Second),
+			Actor:    "fixture-actor",
+			Email:    "user@example.invalid",
+		}
+		var storageA, storageB map[string]any
+		_ = json.Unmarshal(raw(cred), &storageA)
+		_ = json.Unmarshal(raw(cred), &storageB)
+		storageB["extra_host_field"] = "different-json-bytes"
+
+		started := make(chan struct{}, 2)
+		release := make(chan struct{})
+		var mu sync.Mutex
+		tokenCalls := 0
+		transport := oauthTransport{callbackID: "cb-race", send: func(_ string, _ pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			mu.Lock()
+			tokenCalls++
+			call := tokenCalls
+			mu.Unlock()
+			if call == 1 {
+				started <- struct{}{}
+				<-release
+			}
+			return pluginapi.HTTPResponse{
+				StatusCode: 200,
+				Body:       raw(map[string]any{"access_token": "rotated-access-2", "refresh_token": "rotating-rt-2", "expires_in": 3600}),
+			}, nil
+		}}
+
+		var wg sync.WaitGroup
+		var respA, respB pluginapi.AuthRefreshResponse
+		var errA, errB *pluginabi.Error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			respA, errA = rt.generation.refresh(pluginapi.AuthRefreshRequest{
+				AuthID:       "aws-quickwork-race.json",
+				AuthProvider: id,
+				StorageJSON:  raw(storageA),
+			}, transport)
+		}()
+		<-started
+		go func() {
+			defer wg.Done()
+			respB, errB = rt.generation.refresh(pluginapi.AuthRefreshRequest{
+				AuthID:       "aws-quickwork-race.json",
+				AuthProvider: id,
+				StorageJSON:  raw(storageB),
+				Metadata:     map[string]any{"note": "caller-b"},
+			}, transport)
+		}()
+		time.Sleep(30 * time.Millisecond)
+		close(release)
+		wg.Wait()
+
+		if errA != nil || errB != nil {
+			t.Fatalf("concurrent refreshes failed: errA=%v errB=%v", errA, errB)
+		}
+		if tokenCalls != 1 {
+			t.Fatalf("expected 1 upstream /token call for concurrent same-AuthID refreshes, got %d", tokenCalls)
+		}
+		if respB.Auth.Metadata["note"] != "caller-b" || respB.Auth.Metadata["access_token"] != "rotated-access-2" {
+			t.Fatalf("second caller did not receive fresh token with its own host metadata: %#v", respB.Auth.Metadata)
+		}
+
+		// A subsequent caller holding the stale pre-refresh snapshot (rotating-rt-1)
+		// must reuse the cached fresh credential instead of re-spending rotating-rt-1.
+		respC, errC := rt.generation.refresh(pluginapi.AuthRefreshRequest{
+			AuthID:       "aws-quickwork-race.json",
+			AuthProvider: id,
+			StorageJSON:  raw(storageA),
+			Metadata:     map[string]any{"note": "caller-c"},
+		}, transport)
+		if errC != nil || tokenCalls != 1 {
+			t.Fatalf("stale-snapshot refresh should reuse cached credential without hitting /token: calls=%d err=%v", tokenCalls, errC)
+		}
+		if respC.Auth.Metadata["access_token"] != "rotated-access-2" || respC.Auth.Metadata["note"] != "caller-c" {
+			t.Fatalf("unexpected cached refresh response: %#v", respC.Auth.Metadata)
+		}
+		_ = respA
+	})
+
+	t.Run("ensureFreshCredential_refreshes_when_id_token_is_expiring", func(t *testing.T) {
+		var rt engine
+		cfg := defaultSettings()
+		rt.swap(&cfg)
+		t.Cleanup(rt.stop)
+
+		expiringID := makeTestJWT(map[string]any{"exp": time.Now().Add(20 * time.Second).Unix()})
+		cred := credential{
+			Type:     id,
+			Portal:   personal,
+			Tenant:   personalTenant,
+			TokenURL: "https://oidc.us-east-1.amazonaws.com/token",
+			ClientID: "fixture-client",
+			Access:   "old-access",
+			Refresh:  "old-refresh",
+			Identity: expiringID,
+			Expires:  time.Now().Add(40 * time.Minute).UTC().Truncate(time.Second),
+			Actor:    "fixture-actor",
+		}
+		transport := oauthTransport{callbackID: "cb-fresh", send: func(_ string, _ pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			return pluginapi.HTTPResponse{
+				StatusCode: 200,
+				Body:       raw(map[string]any{"access_token": "fresh-access", "refresh_token": "fresh-refresh", "expires_in": 3600}),
+			}, nil
+		}}
+		saved, refreshed, failure := rt.generation.ensureFreshCredential("aws-quickwork-idexp.json", id, raw(cred), nil, nil, transport, nil)
+		if failure != nil || !refreshed || saved.Identity != "" || saved.bearer() != "fresh-access" {
+			t.Fatalf("expected proactive refresh on expiring id_token, got refreshed=%v id=%q bearer=%q err=%v", refreshed, saved.Identity, saved.bearer(), failure)
 		}
 	})
 }
