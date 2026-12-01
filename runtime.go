@@ -32,7 +32,6 @@ type settings struct {
 	SessionReuse     bool
 	SessionTTL       time.Duration
 	KeepSessions     bool
-	ThinkingEffort   string
 	ChatAgentID      string
 	Timezone         string
 	Locale           string
@@ -66,7 +65,6 @@ func parseSettings(raw []byte) (settings, *pluginabi.Error) {
 		SessionReuse     *bool     `yaml:"session_reuse"`
 		SessionTTL       string    `yaml:"session_ttl"`
 		KeepSessions     *bool     `yaml:"keep_sessions"`
-		ThinkingEffort   string    `yaml:"thinking_effort"`
 		ChatAgentID      string    `yaml:"chat_agent_id"`
 		Timezone         string    `yaml:"timezone"`
 		Locale           string    `yaml:"locale"`
@@ -76,7 +74,7 @@ func parseSettings(raw []byte) (settings, *pluginabi.Error) {
 	}
 	decoder := yaml.NewDecoder(bytes.NewReader(raw))
 	decoder.KnownFields(true)
-	bad := pluginabi.NewError("invalid_config", "Invalid QuickWork config; remove legacy bridge_origins", 400)
+	bad := pluginabi.NewError("invalid_config", "Invalid QuickWork config; remove legacy bridge_origins or thinking_effort", 400)
 	if decoder.Decode(&fields) != nil || decoder.Decode(new(any)) != io.EOF {
 		return settings{}, bad
 	}
@@ -102,13 +100,6 @@ func parseSettings(raw []byte) (settings, *pluginabi.Error) {
 	}
 	if fields.KeepSessions != nil {
 		cfg.KeepSessions = *fields.KeepSessions
-	}
-	effort := strings.ToLower(strings.TrimSpace(fields.ThinkingEffort))
-	switch effort {
-	case "", "off", "low", "medium", "high":
-		cfg.ThinkingEffort = effort
-	default:
-		return settings{}, bad
 	}
 	cfg.ChatAgentID = strings.TrimSpace(fields.ChatAgentID)
 	if tz := strings.TrimSpace(fields.Timezone); tz != "" {
@@ -204,7 +195,7 @@ func models() pluginapi.ModelResponse {
 	list := make([]pluginapi.ModelInfo, 0, len(modes))
 	for _, mode := range modes {
 		model := id + "-" + mode
-		list = append(list, pluginapi.ModelInfo{ID: model, Object: "model", OwnedBy: id, Type: id, Name: model, DisplayName: name + " (" + mode + ")"})
+		list = append(list, pluginapi.ModelInfo{ID: model, Object: "model", OwnedBy: id, Type: id, Name: model, DisplayName: name + " (" + mode + ")", Thinking: &pluginapi.ThinkingSupport{ZeroAllowed: true, Levels: []string{"none", "low", "medium", "high"}}})
 	}
 	return pluginapi.ModelResponse{Provider: id, Models: list}
 }
@@ -216,7 +207,6 @@ func registration() any {
 			{Name: "session_reuse", Type: pluginapi.ConfigFieldTypeBoolean, Default: true, Description: "Reuse upstream QuickWork threads per account/conversation and send only new messages."},
 			{Name: "session_ttl", Type: pluginapi.ConfigFieldTypeString, Default: "30m", Description: "Idle lifetime of in-memory conversation reuse state (1m to 24h)."},
 			{Name: "keep_sessions", Type: pluginapi.ConfigFieldTypeBoolean, Default: false, Description: "Keep upstream sessions when session_reuse is disabled."},
-			{Name: "thinking_effort", Type: pluginapi.ConfigFieldTypeEnum, Default: "", EnumValues: []string{"", "off", "low", "medium", "high"}, Description: "Optional upstream thinking effort override."},
 			{Name: "chat_agent_id", Type: pluginapi.ConfigFieldTypeString, Default: "", Description: "Optional custom QuickWork agent ID for system prompt and tool isolation."},
 			{Name: "timezone", Type: pluginapi.ConfigFieldTypeString, Default: "UTC", Description: "User timezone forwarded in user_message."},
 			{Name: "locale", Type: pluginapi.ConfigFieldTypeString, Default: "en-US", Description: "User locale forwarded in user_message."},

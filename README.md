@@ -17,7 +17,6 @@ plugins:
       session_reuse: true
       session_ttl: 30m
       keep_sessions: false
-      thinking_effort: ""        # "", off, low, medium, high
       chat_agent_id: ""          # optional custom QuickWork agent ID
       timezone: UTC
       locale: en-US
@@ -32,7 +31,7 @@ For a remote CPA host, start the same native OAuth flow using the management key
 
 ## Chat, tools, attachments, and quota
 
-- **Models:** Call `/v1/models` and `/v1/chat/completions` with `aws-quickwork-smart`, `aws-quickwork-fast`, `aws-quickwork-balanced`, or `aws-quickwork-auto`.
+- **Models:** Call `/v1/models` and `/v1/chat/completions` with `aws-quickwork-smart`, `aws-quickwork-fast`, `aws-quickwork-balanced`, or `aws-quickwork-auto`. Set `reasoning_effort` per request to `none`, `low`, `medium`, or `high`; `none` maps to upstream `off`. Omit the field for the upstream default. Remove the legacy plugin-level `thinking_effort` setting.
 - **Prompt relay & tool bridge:** Caller `system`/`developer` messages and `<caller_tool_interface>` definitions are relayed at the head of the user turn (QuickWork ignores `user_message.payload.system_prompt` and treats `custom_prompt` as low-trust preferences). Supports JSON and SSE, client-side `tools`/`functions`/`tool_choice`/`parallel_tool_calls`, alternate tool markers/fenced/bare JSON shapes, namespace prefix resolution, native `tool_progress` fallback, and `stream_options.include_usage`. Tool-enabled streams are buffered until turn completion so markers never leak into prose; whitespace-only or zero-width-only replies fail cleanly instead of returning an empty stop.
 - **64 KB frame limit & attachments:** Oversized user prompts (≥ 8 KB pushing `user_message` over 63 KB) first attempt out-of-band attachment upload with DLP scan polling (`ALLOW` only) and `files/upload/<thread>` delivery while keeping caller instructions in the message text. Unavailable or blocked uploads fall back to UTF-8-safe middle trimming.
 - **Session reuse:** When `session_reuse` is enabled (default), each `(authID, conversation)` reuses its upstream thread and sends only incremental message deltas (`X-Conversation-Id` / `X-Thread-Id` headers are honored for conversation isolation). Expired upstream threads automatically reset and retry with the full transcript before any output is emitted.
