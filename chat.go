@@ -74,6 +74,7 @@ type requestedFunction struct {
 type chatInput struct {
 	model            string
 	mode             string
+	thinkingEffort   string
 	messages         []chatMessage
 	prompt           string
 	instructions     string
@@ -378,6 +379,22 @@ func invalidInput() *pluginabi.Error {
 	return pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, "Invalid or unsupported QuickWork text Chat Completions request", 400)
 }
 
+func parseReasoningEffort(raw json.RawMessage) (string, *pluginabi.Error) {
+	if len(raw) == 0 {
+		return "", nil
+	}
+	var effort string
+	if json.Unmarshal(raw, &effort) == nil {
+		switch effort {
+		case "none":
+			return "off", nil
+		case "low", "medium", "high":
+			return effort, nil
+		}
+	}
+	return "", pluginabi.NewError(pluginabi.ErrorCodeRequestScoped, "Unsupported reasoning_effort; supported values: none, low, medium, high", 400)
+}
+
 func prepareChat(req pluginapi.ExecutorRequest) (chatInput, *pluginabi.Error) {
 	result := chatInput{
 		model:         req.Model,
@@ -402,6 +419,7 @@ func prepareChat(req pluginapi.ExecutorRequest) (chatInput, *pluginabi.Error) {
 			Type     string            `json:"type"`
 			Function requestedFunction `json:"function"`
 		} `json:"tools"`
+		ReasoningEffort json.RawMessage     `json:"reasoning_effort"`
 		Functions      []requestedFunction `json:"functions"`
 		ToolChoice     json.RawMessage     `json:"tool_choice"`
 		FunctionChoice json.RawMessage     `json:"function_call"`
@@ -413,6 +431,24 @@ func prepareChat(req pluginapi.ExecutorRequest) (chatInput, *pluginabi.Error) {
 	if json.Unmarshal(req.Payload, &body) != nil || body.N > 1 || len(body.Messages) == 0 {
 		return result, invalidInput()
 	}
+	// Validate the explicit client value before CPA's thinking normalization.
+	var original struct {
+		ReasoningEffort json.RawMessage `json:"reasoning_effort"`
+	}
+	if len(req.OriginalRequest) > 0 && json.Unmarshal(req.OriginalRequest, &original) == nil && len(original.ReasoningEffort) > 0 {
+		if _, failure := parseReasoningEffort(original.ReasoningEffort); failure != nil {
+			return result, failure
+		}
+		if len(body.ReasoningEffort) == 0 {
+			body.ReasoningEffort = original.ReasoningEffort
+		}
+	}
+	effort, failure := parseReasoningEffort(body.ReasoningEffort)
+	if failure != nil {
+		return result, failure
+	}
+	result.thinkingEffort = effort
+
 	for _, m := range body.Messages {
 		role := strings.ToLower(strings.TrimSpace(m.Role))
 		switch role {
@@ -1130,7 +1166,6 @@ func sendEvent(mu *sync.Mutex, conn *websocket.Conn, kind string, payload map[st
 type chatOptions struct {
 	timezone         string
 	locale           string
-	thinkingEffort   string
 	chatAgentID      string
 	outpostID        string
 	workingSessionID string
@@ -1150,7 +1185,6 @@ func (g *generation) chatOpts(proxyRaw string, transport oauthTransport) chatOpt
 	return chatOptions{
 		timezone:         tz,
 		locale:           loc,
-		thinkingEffort:   g.ThinkingEffort,
 		chatAgentID:      g.ChatAgentID,
 		outpostID:        g.OutpostID,
 		workingSessionID: g.WorkingSessionID,
@@ -1245,8 +1279,8 @@ func performChat(ctx context.Context, conn *websocket.Conn, input chatInput, sav
 	if opts.chatAgentID != "" {
 		turn["chat_agent_id"] = opts.chatAgentID
 	}
-	if opts.thinkingEffort != "" {
-		turn["thinking_effort"] = opts.thinkingEffort
+	if input.thinkingEffort != "" {
+		turn["thinking_effort"] = input.thinkingEffort
 	}
 
 	// Oversized prompt handling: attempt out-of-band attachment upload (user

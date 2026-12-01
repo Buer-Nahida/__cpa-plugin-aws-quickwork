@@ -8,12 +8,14 @@
 
 调用 `/v1/models` 和 `/v1/chat/completions`，使用 `aws-quickwork-{smart,fast,balanced,auto}`，主要特性包括：
 
+- **动态思考等级**：请求中的 `reasoning_effort` 支持 `none`、`low`、`medium`、`high`，其中 `none` 转换为上游 `off`；未传入时使用上游默认值。旧版插件全局 `thinking_effort` 配置需删除。
+
 - **指令透传与强化工具桥接**：将 `system`/`developer` 指令与 `<caller_tool_interface>` 工具定义置于用户轮次头部（上游忽略 `system_prompt` 字段），支持 JSON/SSE、多格式工具调用解析、命名空间前缀匹配、原生 `tool_progress` 兜底及零宽空白回复检测。
 - **64 KB 帧限制与超长附件上传**：单帧超限时优先走上游附件上传 + DLP 扫描（仅接受 `ALLOW`）+ 会话文件投递，失败或拦截时自动降级为 UTF-8 安全的中间截断。
 - **会话复用**：默认开启 `session_reuse`，按账号与会话键（支持 `X-Conversation-Id` / `X-Thread-Id`）复用上游线程并增量发送新增消息；上游线程过期时在输出前自动重建并回退全量上下文。
 - **官方额度查询**：通过上游 `qbs-event`（`profile/usage`）读取月度与超额分钟数配额及订阅等级，不伪造未上报的上限；当凭据或套餐不支持该接口时明确提示而非显示为零。
 - **出站代理路由**：统一通过凭据级 `proxy_url` 或插件配置 `proxy_url`（支持 `http://`、`https://`、`socks5://`、`socks5h://`、`direct`）路由 WebSocket、附件上传、额度同步与 Token 刷新。若在特定环境中遇到 TLS 握手超时（上游 Issue #10），可为 CPA 进程临时设置 `GODEBUG=tlsmlkem=0`。
 
-可选配置项见[英文说明](README.md)（`request_timeout`、`session_reuse`、`session_ttl`、`keep_sessions`、`thinking_effort`、`chat_agent_id`、`timezone`、`locale`、`proxy_url`）。不支持 Responses API 或配额重置。
+可选配置项见[英文说明](README.md)（`request_timeout`、`session_reuse`、`session_ttl`、`keep_sessions`、`chat_agent_id`、`timezone`、`locale`、`proxy_url`）。不支持 Responses API 或配额重置。
 
 运行 `go test -race ./...`（无 CGO 环境可用 `CGO_ENABLED=0 go test ./...`）、`./build.sh` 构建。GitHub Actions 的 **Build plugin** 工作流原生构建并测试以上四个平台；成功运行后可下载 `aws-quickwork-release-assets`，内含四个发布 ZIP 和合并后的 `checksums.txt`，不会自动发布。

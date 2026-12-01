@@ -310,13 +310,13 @@ func TestDirectWebSocketTurn(t *testing.T) {
 		Model:        id + "-smart",
 		Format:       "openai",
 		SourceFormat: "openai",
-		Payload:      []byte(`{"messages":[{"role":"system","content":"Use concise answers"},{"role":"assistant","tool_calls":[{"id":"call_prior","function":{"name":"lookup","arguments":"{\"id\":1}"}}]},{"role":"tool","tool_call_id":"call_prior","content":"result"}],"tools":[{"type":"function","function":{"name":"lookup"}}]}`),
+		Payload:      []byte(`{"reasoning_effort":"medium","messages":[{"role":"system","content":"Use concise answers"},{"role":"assistant","tool_calls":[{"id":"call_prior","function":{"name":"lookup","arguments":"{\"id\":1}"}}]},{"role":"tool","tool_call_id":"call_prior","content":"result"}],"tools":[{"type":"function","function":{"name":"lookup"}}]}`),
 	})
 	if failure != nil {
 		t.Fatal(failure)
 	}
 	var text strings.Builder
-	opts := chatOptions{timezone: "UTC", locale: "en-US", thinkingEffort: "medium", chatAgentID: "agent-custom"}
+	opts := chatOptions{timezone: "UTC", locale: "en-US", chatAgentID: "agent-custom"}
 	result, failure := performChat(t.Context(), conn, input, credential{Actor: "fixture"}, opts, func(delta string) bool { text.WriteString(delta); return true })
 	if failure != nil || len(result.Tools) != 1 || result.Tools[0].Function.Name != "lookup" || result.Tools[0].Function.Arguments != `{"id":42}` || text.String() != "checking" || result.Usage.Cached != 3 || result.Usage.CacheWrite != 4 {
 		t.Fatalf("unexpected result: %+v; %q; %v", result, text.String(), failure)
@@ -604,7 +604,6 @@ request_timeout: 6m
 session_reuse: false
 session_ttl: 45m
 keep_sessions: true
-thinking_effort: high
 chat_agent_id: custom-agent
 timezone: Asia/Shanghai
 locale: zh-CN
@@ -613,7 +612,7 @@ proxy_url: socks5://user:pass@127.0.0.1:1080
 	if failure != nil {
 		t.Fatalf("valid settings rejected: %v", failure)
 	}
-	if cfg.Timeout != 6*time.Minute || cfg.SessionReuse || cfg.SessionTTL != 45*time.Minute || !cfg.KeepSessions || cfg.ThinkingEffort != "high" || cfg.ChatAgentID != "custom-agent" || cfg.Timezone != "Asia/Shanghai" || cfg.Locale != "zh-CN" || cfg.ProxyURL != "socks5://user:pass@127.0.0.1:1080" {
+	if cfg.Timeout != 6*time.Minute || cfg.SessionReuse || cfg.SessionTTL != 45*time.Minute || !cfg.KeepSessions || cfg.ChatAgentID != "custom-agent" || cfg.Timezone != "Asia/Shanghai" || cfg.Locale != "zh-CN" || cfg.ProxyURL != "socks5://user:pass@127.0.0.1:1080" {
 		t.Fatalf("unexpected parsed settings: %+v", cfg)
 	}
 	for _, valid := range []string{"", "direct", "http://127.0.0.1:8080", "https://proxy.example.com:8443", "socks5://127.0.0.1:1080", "socks5h://u:p@127.0.0.1:1080"} {
